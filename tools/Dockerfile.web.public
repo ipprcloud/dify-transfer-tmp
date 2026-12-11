@@ -1,0 +1,67 @@
+# 用公网基础镜像构建 Dify web（替代内网 dify-base:rocky96-node22）。
+# 与交付包 web/Dockerfile 的阶段结构保持一致，只把 base 换成 node:22-bookworm。
+FROM node:22-bookworm AS base
+
+ENV PNPM_HOME=/app/web/pnpm
+ENV PATH="$PNPM_HOME:$PATH"
+ENV NEXT_TELEMETRY_DISABLED=1
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tini ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && corepack enable \
+ && corepack prepare pnpm@10.32.1 --activate \
+ && groupadd -g 1001 dify 2>/dev/null || true \
+ && useradd -u 1001 -g 1001 -m -s /bin/bash dify 2>/dev/null || true \
+ && mkdir -p /app/web/pnpm && chown -R dify:1001 /app/web
+
+# install packages
+FROM base AS packages
+WORKDIR /app/web
+COPY package.json ./
+COPY pnpm-lock.yaml ./
+ENV NODE_OPTIONS="--max-old-space-size=4096"
+RUN pnpm install --frozen-lockfile --registry https://registry.npmmirror.com/
+
+# build resources
+FROM base AS builder
+WORKDIR /app/web
+COPY --from=packages /app/web/ ./
+COPY . .
+
+ENV NODE_OPTIONS="--max-old-space-size=4096"
+
+# 子路径部署（/365preview）必须在构建期烘进去，Next.js 在 next.config.ts 里解析 basePath
+ARG NEXT_PUBLIC_BASE_PATH=""
+ENV NEXT_PUBLIC_BASE_PATH=${NEXT_PUBLIC_BASE_PATH}
+
+RUN pnpm build
+
+# production stage
+FROM base AS production
+ENV NODE_ENV=production
+ENV EDITION=SELF_HOSTED
+ENV DEPLOY_ENV=PRODUCTION
+ENV CONSOLE_API_URL=http://127.0.0.1:5001
+ENV APP_API_URL=http://127.0.0.1:5001
+ENV MARKETPLACE_API_URL=http://127.0.0.1:5001
+ENV MARKETPLACE_URL=http://127.0.0.1:5001
+ENV PORT=3000
+ENV PM2_INSTANCES=2
+
+WORKDIR /app/web
+COPY --from=builder /app/web/public ./public
+COPY --from=builder /app/web/.next/standalone ./
+COPY --from=builder /app/web/.next/static ./.next/static
+
+COPY --chown=dify:1001 --chmod=755 docker/entrypoint.sh /entrypoint.sh
+RUN node -e "const fs=require('fs');const p='/entrypoint.sh';fs.writeFileSync(p,fs.readFileSync(p,'utf8').replace(/\r\n/g,'\n'))"
+
+RUN pnpm add -g pm2 --registry=https://registry.npmmirror.com \
+ && mkdir -p /.pm2 \
+ && chown -R dify:1001 /.pm2 /app/web \
+ && chmod -R g=u /.pm2 /app/web
+
+USER dify
+EXPOSE 3000
+ENTRYPOINT ["/usr/bin/tini", "--", "/bin/bash", "/entrypoint.sh"]
